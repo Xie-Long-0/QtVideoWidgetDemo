@@ -1,4 +1,9 @@
 #include "GLVideoWidget.h"
+#include <QDebug>
+
+extern "C" {
+#include "libswscale/swscale.h"
+}
 
 static const char *vsrc = R"(
 attribute vec4 vertexIn;
@@ -39,18 +44,35 @@ GLVideoWidget::GLVideoWidget(FrameQueue *q, QWidget *parent)
 GLVideoWidget::~GLVideoWidget()
 {
     if (m_frame) av_frame_free(&m_frame);
+    if (m_converted) av_frame_free(&m_converted);
+    if (m_sws) sws_freeContext(m_sws);
+
+    // 纹理释放需要当前 context 有效
+    if (context())
+    {
+        makeCurrent();
+        if (texY) glDeleteTextures(1, &texY);
+        if (texU) glDeleteTextures(1, &texU);
+        if (texV) glDeleteTextures(1, &texV);
+        doneCurrent();
+    }
 }
 
 void GLVideoWidget::initializeGL()
 {
     initializeOpenGLFunctions();
 
-    program.addShaderFromSourceCode(QOpenGLShader::Vertex, vsrc);
-    program.addShaderFromSourceCode(QOpenGLShader::Fragment, fsrc);
-    if (!program.link())
+    const bool compiled =
+        program.addShaderFromSourceCode(QOpenGLShader::Vertex, vsrc) &&
+        program.addShaderFromSourceCode(QOpenGLShader::Fragment, fsrc) &&
+        program.link();
+    if (!compiled)
     {
-        qCritical() << "Shader link error:" << program.log();
+        qCritical() << "Shader build/link error:" << program.log();
+        m_programReady = false;
+        return;
     }
+    m_programReady = true;
 
     glGenTextures(1, &texY);
     glGenTextures(1, &texU);
@@ -59,15 +81,22 @@ void GLVideoWidget::initializeGL()
 
 void GLVideoWidget::paintGL()
 {
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    // link 失败时没有可用的 program，继续画只会得到黑屏且掩盖问题
+    if (!m_programReady)
+        return;
+
     AVFrame *f = m_queue->pop();
     if (f)
     {
         if (m_frame) av_frame_free(&m_frame);
         m_frame = f;
-        uploadFrame(f);
-    }
 
-    glClear(GL_COLOR_BUFFER_BIT);
+        const AVFrame *src = ensureYuv420p(m_frame);
+        if (src)
+            uploadFrame(src);
+    }
 
     program.bind();
 
@@ -108,7 +137,59 @@ void GLVideoWidget::resizeGL(int w, int h)
     glViewport(0, 0, w, h);
 }
 
-void GLVideoWidget::uploadFrame(AVFrame *f)
+// 上传路径只认 YUV420P 三平面；其他格式（nv12 / 10bit / j420p 等）
+// 直接把 data[1] 当 U 平面会读错，部分格式甚至没有独立平面
+const AVFrame *GLVideoWidget::ensureYuv420p(const AVFrame *f)
+{
+    if (f->format == AV_PIX_FMT_YUV420P)
+        return f;
+
+    m_sws = sws_getCachedContext(m_sws,
+        f->width, f->height, static_cast<AVPixelFormat>(f->format),
+        f->width, f->height, AV_PIX_FMT_YUV420P,
+        SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!m_sws)
+    {
+        qWarning() << "sws_getCachedContext failed, source format:" << f->format;
+        return nullptr;
+    }
+
+    if (!m_converted)
+    {
+        m_converted = av_frame_alloc();
+        if (!m_converted)
+        {
+            qWarning() << "av_frame_alloc for converted frame failed";
+            return nullptr;
+        }
+    }
+
+    if (m_converted->width != f->width || m_converted->height != f->height)
+    {
+        av_frame_unref(m_converted);
+        m_converted->format = AV_PIX_FMT_YUV420P;
+        m_converted->width = f->width;
+        m_converted->height = f->height;
+        if (av_frame_get_buffer(m_converted, 0) < 0)
+        {
+            qWarning() << "av_frame_get_buffer failed for" << f->width << "x" << f->height;
+            return nullptr;
+        }
+    }
+
+    const int scaled = sws_scale(m_sws,
+        f->data, f->linesize, 0, f->height,
+        m_converted->data, m_converted->linesize);
+    if (scaled <= 0)
+    {
+        qWarning() << "sws_scale failed, source format:" << f->format;
+        return nullptr;
+    }
+
+    return m_converted;
+}
+
+void GLVideoWidget::uploadFrame(const AVFrame *f)
 {
     int w = f->width;
     int h = f->height;

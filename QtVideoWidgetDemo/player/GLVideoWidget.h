@@ -5,6 +5,7 @@
 #include <QTimer>
 #include "FrameQueue.h"
 
+struct SwsContext;
 
 class GLVideoWidget : public QOpenGLWidget, protected QOpenGLFunctions
 {
@@ -21,8 +22,14 @@ private:
     FrameQueue *m_queue;
     AVFrame *m_frame = nullptr;
 
-    QOpenGLShaderProgram program;
-    GLuint texY, texU, texV;
+    // 非 YUV420P 输入的转换上下文，只在格式不匹配时创建
+    SwsContext *m_sws = nullptr;
+    AVFrame *m_converted = nullptr;
 
-    void uploadFrame(AVFrame *f);
+    QOpenGLShaderProgram program;
+    GLuint texY = 0, texU = 0, texV = 0;
+    bool m_programReady = false;
+
+    void uploadFrame(const AVFrame *f);
+    const AVFrame *ensureYuv420p(const AVFrame *f);
 };

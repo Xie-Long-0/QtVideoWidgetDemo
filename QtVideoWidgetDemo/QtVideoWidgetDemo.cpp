@@ -9,25 +9,31 @@ QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
 {
     ui.setupUi(this);
 
-    m_decoder = new RtspDecoder("rtsp://192.168.127.20:562/session0.mpg", m_queue);
+    m_decoder = std::make_unique<RtspDecoder>("rtsp://192.168.127.10:562/session0.mpg",
+                                              m_queue.get());
     m_decoder->start();
 
-    GLVideoWidget *videoWidget = new GLVideoWidget(m_queue, this);
+    m_videoWidget = new GLVideoWidget(m_queue.get(), this);
     QHBoxLayout *layout = new QHBoxLayout(this);
-    layout->addWidget(videoWidget);
+    layout->addWidget(m_videoWidget);
 }
 
 QtVideoWidgetDemo::~QtVideoWidgetDemo()
 {
-    m_decoder->stop();
-    // 正常情况下中断回调会让解码线程立刻返回；这里加超时兜底，
-    // 避免阻塞在 av_read_frame 时把窗口关闭流程卡死
-    if (!m_decoder->wait(5000))
+    if (m_decoder)
     {
-        qWarning() << "Decoder thread did not exit in 5s, terminating";
-        m_decoder->terminate();
-        m_decoder->wait();
+        m_decoder->stop();
+        // 正常情况下中断回调会让解码线程立刻返回；这里加超时兜底，
+        // 避免阻塞在 av_read_frame 时把窗口关闭流程卡死
+        if (!m_decoder->wait(5000))
+        {
+            qWarning() << "Decoder thread did not exit in 5s, terminating";
+            m_decoder->terminate();
+            m_decoder->wait();
+        }
     }
-    delete m_decoder;
-    delete m_queue;
+
+    // 先销毁持有队列指针的渲染端，再让成员按逆序释放 decoder 与队列
+    delete m_videoWidget;
+    m_videoWidget = nullptr;
 }

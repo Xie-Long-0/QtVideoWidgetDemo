@@ -131,6 +131,12 @@ void RtspDecoder::run()
         ret = av_read_frame(fmt, pkt);
         if (ret < 0)
         {
+            // 流正常结束就退出线程，否则会一直空转重试
+            if (ret == AVERROR_EOF)
+            {
+                qDebug() << "Stream EOF, decoder stopping for" << m_url;
+                break;
+            }
             QThread::msleep(10); // 等待一段时间再尝试读取，避免CPU占用过高
             continue;
         }

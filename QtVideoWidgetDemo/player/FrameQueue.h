@@ -10,6 +10,18 @@ extern "C" {
 class FrameQueue
 {
 public:
+    // 队列销毁时释放残留帧，否则退出前未消费的帧会全部泄漏
+    ~FrameQueue()
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        while (!queue.empty())
+        {
+            AVFrame *f = queue.front();
+            queue.pop();
+            av_frame_free(&f);
+        }
+    }
+
     void push(AVFrame *f)
     {
         std::lock_guard<std::mutex> lock(mtx);
