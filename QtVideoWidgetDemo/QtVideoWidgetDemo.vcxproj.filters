@@ -63,4 +63,9 @@
       <Filter>player</Filter>
     </QtMoc>
   </ItemGroup>
+  <ItemGroup>
+    <None Include="..\README.md">
+      <Filter>Resource Files</Filter>
+    </None>
+  </ItemGroup>
 </Project>
