@@ -15,7 +15,16 @@ public:
     QtVideoWidgetDemo(QWidget *parent = nullptr);
     ~QtVideoWidgetDemo();
 
+public slots:
+    void onBtnPlayClicked();
+
 private:
+    // 停掉并回收当前解码线程；会先断开信号，避免停止过程中的回调改写界面状态
+    void stopPlayback();
+    // 在空白页上显示一行状态/错误文字
+    void setInfo(const QString &text, bool isError = false);
+    void showError(const QString &message);
+
     Ui::QtVideoWidgetDemoClass ui;
     // 成员按声明逆序销毁：decoder -> queue，
     // 保证使用队列的一方先于队列本身消失

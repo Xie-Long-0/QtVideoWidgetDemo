@@ -32,6 +32,7 @@ void RtspDecoder::run()
     if (!fmt)
     {
         qCritical() << "avformat_alloc_context failed for" << m_url;
+        emit errorOccurred(QString::fromUtf8("无法创建解封装上下文（内存不足）"));
         return;
     }
     fmt->interrupt_callback.callback = &RtspDecoder::interruptCallback;
@@ -53,6 +54,7 @@ void RtspDecoder::run()
     if (ret < 0)
     {
         qCritical() << "Failed to open input for" << m_url << ":" << ffErr(ret);
+        emit errorOccurred(QString::fromUtf8("打开地址失败：%1").arg(ffErr(ret)));
         avformat_close_input(&fmt);
         return;
     }
@@ -62,6 +64,7 @@ void RtspDecoder::run()
     if (ret < 0)
     {
         qCritical() << "Failed to find stream info for" << m_url << ":" << ffErr(ret);
+        emit errorOccurred(QString::fromUtf8("读取流信息失败：%1").arg(ffErr(ret)));
         avformat_close_input(&fmt);
         return;
     }
@@ -72,6 +75,7 @@ void RtspDecoder::run()
     if (videoIndex < 0)
     {
         qCritical() << "No video stream in" << m_url << ":" << ffErr(videoIndex);
+        emit errorOccurred(QString::fromUtf8("该地址不包含视频流：%1").arg(ffErr(videoIndex)));
         avformat_close_input(&fmt);
         return;
     }
@@ -81,6 +85,7 @@ void RtspDecoder::run()
     if (!codec)
     {
         qCritical() << "No decoder for codec id" << par->codec_id << "in" << m_url;
+        emit errorOccurred(QString::fromUtf8("找不到可用的解码器（codec id %1）").arg(par->codec_id));
         avformat_close_input(&fmt);
         return;
     }
@@ -89,6 +94,7 @@ void RtspDecoder::run()
     if (!ctx)
     {
         qCritical() << "avcodec_alloc_context3 failed for" << m_url;
+        emit errorOccurred(QString::fromUtf8("无法创建解码上下文（内存不足）"));
         avformat_close_input(&fmt);
         return;
     }
@@ -97,6 +103,7 @@ void RtspDecoder::run()
     if (ret < 0)
     {
         qCritical() << "Failed to copy codec parameters for" << m_url << ":" << ffErr(ret);
+        emit errorOccurred(QString::fromUtf8("复制解码参数失败：%1").arg(ffErr(ret)));
         avcodec_free_context(&ctx);
         avformat_close_input(&fmt);
         return;
@@ -106,6 +113,7 @@ void RtspDecoder::run()
     if (ret < 0)
     {
         qCritical() << "Failed to open codec for" << m_url << ":" << ffErr(ret);
+        emit errorOccurred(QString::fromUtf8("打开解码器失败：%1").arg(ffErr(ret)));
         avcodec_free_context(&ctx);
         avformat_close_input(&fmt);
         return;
@@ -119,12 +127,15 @@ void RtspDecoder::run()
     if (!pkt || !frame)
     {
         qCritical() << "Failed to allocate packet/frame for" << m_url;
+        emit errorOccurred(QString::fromUtf8("无法分配解码缓冲（内存不足）"));
         av_packet_free(&pkt);
         av_frame_free(&frame);
         avcodec_free_context(&ctx);
         avformat_close_input(&fmt);
         return;
     }
+
+    emit opened();
 
     while (m_running.load())
     {
@@ -165,4 +176,6 @@ void RtspDecoder::run()
     av_frame_free(&frame);
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt);
+
+    emit finished();
 }

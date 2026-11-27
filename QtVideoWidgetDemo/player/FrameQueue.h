@@ -13,6 +13,12 @@ public:
     // 队列销毁时释放残留帧，否则退出前未消费的帧会全部泄漏
     ~FrameQueue()
     {
+        clear();
+    }
+
+    // 切换码流前丢弃旧帧，避免新流播出前先闪一下上一条流的内容
+    void clear()
+    {
         std::lock_guard<std::mutex> lock(mtx);
         while (!queue.empty())
         {

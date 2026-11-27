@@ -16,6 +16,14 @@ public:
         m_running = false;
     }
 
+signals:
+    // 流信息与解码器就绪，可以显示画面了（工作线程发出，自动排队到接收者线程）
+    void opened();
+    // 打开失败/无视频流/解码器不可用等，message 已本地化，可直接显示
+    void errorOccurred(const QString &message);
+    // 线程正常退出（EOF 或被 stop）；失败路径只发 errorOccurred
+    void finished();
+
 protected:
     void run() override;
 

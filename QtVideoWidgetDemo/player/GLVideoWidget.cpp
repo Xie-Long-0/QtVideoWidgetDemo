@@ -137,11 +137,14 @@ void GLVideoWidget::resizeGL(int w, int h)
     glViewport(0, 0, w, h);
 }
 
-// 上传路径只认 YUV420P 三平面；其他格式（nv12 / 10bit / j420p 等）
+// 上传路径只认 YUV420P 三平面；其他格式（nv12 / 10bit 等）
 // 直接把 data[1] 当 U 平面会读错，部分格式甚至没有独立平面
 const AVFrame *GLVideoWidget::ensureYuv420p(const AVFrame *f)
 {
-    if (f->format == AV_PIX_FMT_YUV420P)
+    // YUVJ420P 已废弃，但内存布局与 YUV420P 完全一致，差别只在 color range
+    //（J 表示 full range）。着色器本按 full range 计算，直传最省事也最准确；
+    // 交给 swscale 会多打一条 "deprecated pixel format" 并多做一次 full->limited 压缩
+    if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P)
         return f;
 
     m_sws = sws_getCachedContext(m_sws,
