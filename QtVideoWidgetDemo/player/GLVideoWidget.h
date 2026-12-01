@@ -6,11 +6,13 @@
 #include "FrameQueue.h"
 
 struct SwsContext;
+class AudioBuffer;
 
 class GLVideoWidget : public QOpenGLWidget, protected QOpenGLFunctions
 {
 public:
-    GLVideoWidget(FrameQueue *q, QWidget *parent = nullptr);
+    // audio 用于取主时钟；为空时退化为"始终显示最新帧"
+    GLVideoWidget(FrameQueue *q, AudioBuffer *audio, QWidget *parent = nullptr);
     ~GLVideoWidget();
 
 protected:
@@ -20,6 +22,7 @@ protected:
 
 private:
     FrameQueue *m_queue;
+    AudioBuffer *m_audio;
     AVFrame *m_frame = nullptr;
 
     // 非 YUV420P 输入的转换上下文，只在格式不匹配时创建
@@ -40,7 +43,16 @@ private:
     float m_cOffset = 0.5f;
     float m_cScale = 1.0f;
 
+    // 连续等待同一帧的次数，用于发现"PTS 与音频时钟不在同一时间轴"的异常
+    int m_waitCount = 0;
+
     void uploadFrame(const AVFrame *f);
     const AVFrame *ensureYuv420p(const AVFrame *f);
     void updateColorRange(const AVFrame *f);
+    void showFrame(const AVFrame *f);
+
+    // 没有音频时钟时的策略：只显示最新一帧
+    void takeLatestFrame();
+    // 有音频时钟时的策略：按 PTS 对齐，过期的帧丢弃，未到时间的帧继续等
+    void takeFrameByClock(qint64 clockUs);
 };

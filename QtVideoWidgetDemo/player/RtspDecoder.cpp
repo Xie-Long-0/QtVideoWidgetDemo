@@ -3,6 +3,8 @@
 #include <QElapsedTimer>
 #include <cerrno>
 
+#include "AudioBuffer.h"
+
 extern "C" {
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
@@ -16,6 +18,10 @@ namespace {
 // 固定成 Windows 上必然被支持的组合，避免依赖设备能力协商
 constexpr int kOutSampleRate = 48000;
 constexpr int kOutChannels = 2;
+
+// AV_TIME_BASE_Q 展开成 C 复合字面量 (AVRational){1, N}，MSVC 不接受，
+// 这里用 C++ 聚合初始化构造等价的时间基
+constexpr AVRational kMicrosecondBase{1, AV_TIME_BASE};
 
 // 把 FFmpeg 返回码转成可读文本，避免日志里只有裸数字
 QString ffErr(int err)
@@ -199,6 +205,8 @@ void RtspDecoder::run()
     emit opened();
 
     // 取走解码器内部已就绪的帧。receive 返回 EAGAIN/EOF 表示暂时取空了
+    // 视频帧的 PTS 统一换算到微秒，供渲染端与音频时钟对齐
+    const AVRational videoTimeBase = fmt->streams[videoIndex]->time_base;
     auto drainFrames = [&]() -> int {
         int count = 0;
         while (avcodec_receive_frame(ctx, frame) == 0)
@@ -209,6 +217,11 @@ void RtspDecoder::run()
                 qWarning() << "av_frame_clone failed, dropping frame";
                 continue;
             }
+
+            clone->pts = (frame->pts == AV_NOPTS_VALUE)
+                ? AV_NOPTS_VALUE
+                : av_rescale_q(frame->pts, videoTimeBase, kMicrosecondBase);
+
             m_queue->push(clone);
             ++count;
         }
@@ -244,6 +257,16 @@ void RtspDecoder::run()
                 continue;
 
             pcm.resize(converted * kOutChannels * 2);
+
+            // 交付给音频输出前，把"这一帧结束的时刻"写进主时钟
+            if (m_audio && aframe->pts != AV_NOPTS_VALUE && aframe->sample_rate > 0)
+            {
+                const qint64 ptsUs = av_rescale_q(aframe->pts, fmt->streams[audioIndex]->time_base,
+                                                  kMicrosecondBase);
+                const qint64 durUs = qint64(aframe->nb_samples) * 1000000LL / aframe->sample_rate;
+                m_audio->setDecodedEndUs(ptsUs + durUs);
+            }
+
             emit audioDataReady(pcm);
         }
     };

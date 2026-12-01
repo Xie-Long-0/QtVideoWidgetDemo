@@ -123,7 +123,7 @@
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="player\AudioBuffer.h" />
+    <QtMoc Include="player\AudioBuffer.h" />
     <ClInclude Include="player\FrameQueue.h" />
     <ClInclude Include="player\GLVideoWidget.h" />
     <QtMoc Include="player\RtspDecoder.h" />

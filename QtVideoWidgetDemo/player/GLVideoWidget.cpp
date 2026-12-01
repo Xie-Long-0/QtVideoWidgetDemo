@@ -1,9 +1,16 @@
 #include "GLVideoWidget.h"
 #include <QDebug>
 
+#include "AudioBuffer.h"
+
 extern "C" {
 #include "libswscale/swscale.h"
 }
+
+// 视频帧允许比主时钟早到的容差：小于它就认为"该显示了"
+constexpr qint64 kWaitThresholdUs = 5000;
+// 落后主时钟超过这个值就丢帧，避免延迟越积越大
+constexpr qint64 kDropThresholdUs = 100000;
 
 static const char *vsrc = R"(
 attribute vec4 vertexIn;
@@ -39,8 +46,8 @@ void main() {
     gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 })";
 
-GLVideoWidget::GLVideoWidget(FrameQueue *q, QWidget *parent)
-    : QOpenGLWidget(parent), m_queue(q)
+GLVideoWidget::GLVideoWidget(FrameQueue *q, AudioBuffer *audio, QWidget *parent)
+    : QOpenGLWidget(parent), m_queue(q), m_audio(audio)
 {
     QTimer *timer = new QTimer(this);
     // 只在有新帧时才重绘，否则 60Hz 的 update() 是纯耗电的空转
@@ -97,28 +104,12 @@ void GLVideoWidget::paintGL()
     if (!m_programReady)
         return;
 
-    // 只取最新一帧：解码快于刷新时丢弃中间帧，
-    // 否则队列会稳定积压到上限，延迟随之固定为若干帧
-    AVFrame *latest = nullptr;
-    while (AVFrame *next = m_queue->pop())
-    {
-        if (latest)
-            av_frame_free(&latest);
-        latest = next;
-    }
-
-    if (latest)
-    {
-        if (m_frame) av_frame_free(&m_frame);
-        m_frame = latest;
-
-        const AVFrame *src = ensureYuv420p(m_frame);
-        if (src)
-        {
-            updateColorRange(src);
-            uploadFrame(src);
-        }
-    }
+    // 有音频主时钟就按 PTS 对齐，否则退化为"只显示最新帧"
+    const qint64 clockUs = m_audio ? m_audio->clockUs() : -1;
+    if (clockUs >= 0)
+        takeFrameByClock(clockUs);
+    else
+        takeLatestFrame();
 
     // 一帧都没收到过，纹理还没分配，此时画只会是黑屏
     if (m_texWidth == 0)
@@ -316,4 +307,81 @@ void GLVideoWidget::updateColorRange(const AVFrame *f)
         m_cOffset = 128.0f / 255.0f;
         m_cScale = 255.0f / 224.0f;
     }
+}
+
+void GLVideoWidget::showFrame(const AVFrame *f)
+{
+    const AVFrame *src = ensureYuv420p(f);
+    if (!src)
+        return;
+
+    updateColorRange(src);
+    uploadFrame(src);
+}
+
+void GLVideoWidget::takeLatestFrame()
+{
+    // 解码快于刷新时丢弃中间帧，否则队列会稳定积压到上限，延迟随之固定
+    AVFrame *latest = nullptr;
+    while (AVFrame *next = m_queue->pop())
+    {
+        if (latest)
+            av_frame_free(&latest);
+        latest = next;
+    }
+
+    if (!latest)
+        return;
+
+    if (m_frame) av_frame_free(&m_frame);
+    m_frame = latest;
+    showFrame(m_frame);
+}
+
+void GLVideoWidget::takeFrameByClock(qint64 clockUs)
+{
+    // 1) 丢掉已经明显落后于主时钟的帧，避免延迟越积越大
+    int dropped = 0;
+    while (dropped < 8)
+    {
+        const AVFrame *head = m_queue->peek();
+        if (!head || head->pts == AV_NOPTS_VALUE)
+            break;
+        if (clockUs - head->pts <= kDropThresholdUs)
+            break;
+
+        AVFrame *late = m_queue->pop();
+        av_frame_free(&late);
+        ++dropped;
+    }
+    if (dropped > 0)
+        qDebug() << "Dropped" << dropped << "video frames behind audio clock";
+
+    // 2) 队首还没到显示时间就保留上一帧，等下一次 tick
+    const AVFrame *head = m_queue->peek();
+    if (!head)
+        return;
+
+    if (head->pts != AV_NOPTS_VALUE && head->pts - clockUs > kWaitThresholdUs)
+    {
+        // 连续等同一帧太久，说明视频 PTS 与音频时钟不在同一时间轴，
+        // 继续严格对齐只会永久黑屏，退化为显示最新帧
+        if (++m_waitCount > 60)
+        {
+            m_waitCount = 0;
+            qWarning() << "Video PTS never catches up with audio clock, falling back";
+            takeLatestFrame();
+        }
+        return;
+    }
+    m_waitCount = 0;
+
+    // 3) 到点了，取出来显示
+    AVFrame *f = m_queue->pop();
+    if (!f)
+        return;
+
+    if (m_frame) av_frame_free(&m_frame);
+    m_frame = f;
+    showFrame(m_frame);
 }

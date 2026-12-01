@@ -59,6 +59,13 @@ public:
         return !queue.empty();
     }
 
+    // 只看队首、不取出：音画同步时要先看 PTS 再决定这一帧该不该现在显示
+    AVFrame *peek() const
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        return queue.empty() ? nullptr : queue.front();
+    }
+
 private:
     std::queue<AVFrame *> queue;
     mutable std::mutex mtx;

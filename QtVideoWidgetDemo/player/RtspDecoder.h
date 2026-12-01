@@ -3,12 +3,15 @@
 #include <atomic>
 #include "FrameQueue.h"
 
+class AudioBuffer;
+
 class RtspDecoder : public QThread
 {
     Q_OBJECT
 public:
-    RtspDecoder(const QString &url, FrameQueue *q)
-        : m_url(url), m_queue(q)
+    // audio 可空；非空时解码出的音频时间会写入它，作为视频对齐的主时钟
+    RtspDecoder(const QString &url, FrameQueue *q, AudioBuffer *audio)
+        : m_url(url), m_queue(q), m_audio(audio)
     {}
 
     void stop()
@@ -36,6 +39,7 @@ private:
 
     QString m_url;
     FrameQueue *m_queue;
+    AudioBuffer *m_audio;
     // 使用原子操作控制线程退出
     std::atomic<bool> m_running{ true };
 };

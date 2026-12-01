@@ -13,7 +13,12 @@ QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
 {
     ui.setupUi(this);
 
-    m_videoWidget = new GLVideoWidget(m_queue.get(), ui.page_player);
+    // 音频缓冲常驻：它同时是视频对齐用的主时钟，不能随播放重建，
+    // 否则渲染端持有的指针会悬垂
+    m_audioBuffer = new AudioBuffer(this);
+    m_audioBuffer->open(QIODevice::ReadOnly);
+
+    m_videoWidget = new GLVideoWidget(m_queue.get(), m_audioBuffer, ui.page_player);
     QHBoxLayout *layout = new QHBoxLayout(ui.page_player);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(m_videoWidget);
@@ -44,13 +49,15 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
 
     stopPlayback();
     m_queue->clear();
+    m_audioBuffer->clear();
+    m_audioBuffer->resetClock();
 
     // 连接期间禁用按钮，避免重复点击把正在建立的连接又拆掉
     ui.btn_play->setEnabled(false);
     setInfo(QString::fromUtf8("正在连接 %1 …").arg(url));
     ui.stackedWidget->setCurrentWidget(ui.page_empty);
 
-    m_decoder = std::make_unique<RtspDecoder>(url, m_queue.get());
+    m_decoder = std::make_unique<RtspDecoder>(url, m_queue.get(), m_audioBuffer);
 
     connect(m_decoder.get(), &RtspDecoder::opened, this, [this, url]() {
         // 只有真正连上才进历史，避免把打错的地址留在下拉框里
@@ -127,9 +134,6 @@ void QtVideoWidgetDemo::ensureAudioOutput()
         return;
     }
 
-    m_audioBuffer = new AudioBuffer(this);
-    m_audioBuffer->open(QIODevice::ReadOnly);
-
     m_audioOutput = new QAudioOutput(format, this);
     // 默认 buffer 偏大（约 0.5s），实时流压到 200ms 以降低听感延迟
     m_audioOutput->setBufferSize(48000 * 2 * 2 / 5);
@@ -145,11 +149,11 @@ void QtVideoWidgetDemo::stopAudio()
         m_audioOutput = nullptr;
     }
 
+    // 缓冲本身常驻（它同时是主时钟），只把内容与时钟状态复位
     if (m_audioBuffer)
     {
         m_audioBuffer->clear();
-        m_audioBuffer->deleteLater();
-        m_audioBuffer = nullptr;
+        m_audioBuffer->resetClock();
     }
 }
 
