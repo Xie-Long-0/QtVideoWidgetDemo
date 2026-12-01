@@ -15,3 +15,10 @@
   libswscale      9. 1.100
   libswresample   6. 1.100
 ```
+
+## 渲染要求
+
+OpenGL 3.3 core：`main()` 在 `QApplication` 之前把默认 `QSurfaceFormat` 设为 3.3
+CoreProfile；shader 为 GLSL 330，顶点属性记录在显式 VAO 上，YUV 三平面用
+`GL_R8`/`GL_RED`（core profile 已移除 `GL_LUMINANCE`）。拿不到 3.3 core 时
+`initializeGL` 打印错误并停止绘制，不做静默降级。

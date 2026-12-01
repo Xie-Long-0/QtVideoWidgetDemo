@@ -12,17 +12,26 @@ constexpr qint64 kWaitThresholdUs = 5000;
 // 落后主时钟超过这个值就丢帧，避免延迟越积越大
 constexpr qint64 kDropThresholdUs = 100000;
 
-static const char *vsrc = R"(
-attribute vec4 vertexIn;
-attribute vec2 textureIn;
-varying vec2 texCoord;
+// GL_R8 定义在 GL 3.0 头文件里，Qt 的 qopengl.h 在 Windows 上只带到 GL 1.1
+#ifndef GL_R8
+#define GL_R8 0x8229
+#endif
+
+static const char *vsrc = R"(#version 330 core
+layout(location = 0) in vec2 posIn;
+layout(location = 1) in vec2 texIn;
+out vec2 texCoord;
+// letterbox：窗口比例与视频比例不一致时按轴缩放，而不是拉伸。
+// 顶点固定为全屏 quad，只有这个 uniform 每帧变化
+uniform vec2 scale;
 void main() {
-    gl_Position = vertexIn;
-    texCoord = textureIn;
+    gl_Position = vec4(posIn * scale, 0.0, 1.0);
+    texCoord = texIn;
 })";
 
-static const char *fsrc = R"(
-varying vec2 texCoord;
+static const char *fsrc = R"(#version 330 core
+in vec2 texCoord;
+out vec4 fragColor;
 uniform sampler2D texY;
 uniform sampler2D texU;
 uniform sampler2D texV;
@@ -34,16 +43,16 @@ uniform float cOffset;
 uniform float cScale;
 
 void main() {
-    float y = (texture2D(texY, texCoord).r - yOffset) * yScale;
-    float u = (texture2D(texU, texCoord).r - cOffset) * cScale;
-    float v = (texture2D(texV, texCoord).r - cOffset) * cScale;
+    float y = (texture(texY, texCoord).r - yOffset) * yScale;
+    float u = (texture(texU, texCoord).r - cOffset) * cScale;
+    float v = (texture(texV, texCoord).r - cOffset) * cScale;
 
     vec3 rgb;
     rgb.r = y + 1.402 * v;
     rgb.g = y - 0.344 * u - 0.714 * v;
     rgb.b = y + 1.772 * u;
 
-    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    fragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 })";
 
 GLVideoWidget::GLVideoWidget(FrameQueue *q, AudioBuffer *audio, QWidget *parent)
@@ -64,13 +73,15 @@ GLVideoWidget::~GLVideoWidget()
     if (m_converted) av_frame_free(&m_converted);
     if (m_sws) sws_freeContext(m_sws);
 
-    // 纹理释放需要当前 context 有效
+    // 纹理与 VAO/VBO 的释放都需要当前 context 有效
     if (context())
     {
         makeCurrent();
         if (texY) glDeleteTextures(1, &texY);
         if (texU) glDeleteTextures(1, &texU);
         if (texV) glDeleteTextures(1, &texV);
+        if (m_vbo.isCreated()) m_vbo.destroy();
+        if (m_vao.isCreated()) m_vao.destroy();
         doneCurrent();
     }
 }
@@ -78,6 +89,21 @@ GLVideoWidget::~GLVideoWidget()
 void GLVideoWidget::initializeGL()
 {
     initializeOpenGLFunctions();
+
+    // 渲染路径按 3.3 core 编写（GLSL 330 + VAO + GL_R8），拿不到就明确失败：
+    // core profile 下 GLSL 120 的 attribute/varying 直接编译不过，
+    // 静默降级只会得到一块黑屏，问题被藏起来
+    const QSurfaceFormat format = context()->format();
+    const bool core33 = format.majorVersion() > 3 ||
+                        (format.majorVersion() == 3 && format.minorVersion() >= 3);
+    if (!core33 || format.profile() != QSurfaceFormat::CoreProfile)
+    {
+        qCritical() << "OpenGL 3.3 core profile required, got"
+                    << format.majorVersion() << "." << format.minorVersion()
+                    << "profile" << format.profile();
+        m_programReady = false;
+        return;
+    }
 
     const bool compiled =
         program.addShaderFromSourceCode(QOpenGLShader::Vertex, vsrc) &&
@@ -89,7 +115,49 @@ void GLVideoWidget::initializeGL()
         m_programReady = false;
         return;
     }
+
+    // core profile 没有默认 VAO，顶点属性必须显式记录到 VAO 上。
+    // 顶点位置固定为 [-1,1] 的全屏 quad，宽高比交给 vertex shader 的 scale uniform
+    static const GLfloat vertices[] = {
+        -1.0f, -1.0f, 0.0f, 1.0f,
+         1.0f, -1.0f, 1.0f, 1.0f,
+        -1.0f,  1.0f, 0.0f, 0.0f,
+         1.0f,  1.0f, 1.0f, 0.0f
+    };
+
+    if (!m_vao.create())
+    {
+        qCritical() << "Failed to create VAO";
+        m_programReady = false;
+        return;
+    }
+    m_vao.bind();
+
+    if (!m_vbo.create())
+    {
+        qCritical() << "Failed to create vertex buffer";
+        m_vao.release();
+        m_programReady = false;
+        return;
+    }
+    m_vbo.bind();
+    m_vbo.allocate(vertices, sizeof(vertices));
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat), nullptr);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(GLfloat),
+                          reinterpret_cast<const void *>(2 * sizeof(GLfloat)));
+
+    m_vbo.release();
+    m_vao.release();
+
     m_programReady = true;
+
+    qDebug() << "GL context" << format.majorVersion() << "." << format.minorVersion()
+             << "profile" << format.profile()
+             << "renderer" << reinterpret_cast<const char *>(glGetString(GL_RENDERER))
+             << "(GLSL 330 core, GL_R8/GL_RED)";
 
     glGenTextures(1, &texY);
     glGenTextures(1, &texU);
@@ -134,7 +202,8 @@ void GLVideoWidget::paintGL()
     glBindTexture(GL_TEXTURE_2D, texV);
     program.setUniformValue("texV", 2);
 
-    // 按视频宽高比做 letterbox：窗口比例与视频比例不一致时留黑边，而不是拉伸画面
+    // 按视频宽高比做 letterbox：窗口比例与视频比例不一致时留黑边，而不是拉伸画面。
+    // 顶点固定，缩放交给 vertex shader，省掉每帧重传顶点数据
     float sx = 1.0f;
     float sy = 1.0f;
     if (m_texWidth > 0 && m_texHeight > 0 && height() > 0)
@@ -146,22 +215,11 @@ void GLVideoWidget::paintGL()
         else
             sx = videoAspect / widgetAspect; // 视频更高，左右留边
     }
+    program.setUniformValue("scale", sx, sy);
 
-    // 简单全屏quad
-    GLfloat vertices[] = {
-        -sx, -sy,  0, 1,
-         sx, -sy,  1, 1,
-        -sx,  sy,  0, 0,
-         sx,  sy,  1, 0
-    };
-
-    glEnableVertexAttribArray(0);
-    glEnableVertexAttribArray(1);
-
-    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 4 * sizeof(float), vertices);
-    glVertexAttribPointer(1, 2, GL_FLOAT, 0, 4 * sizeof(float), vertices + 2);
-
+    m_vao.bind();
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    m_vao.release();
 
     program.release();
 }
@@ -237,6 +295,10 @@ void GLVideoWidget::uploadFrame(const AVFrame *f)
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
+    // core profile 已移除 GL_LUMINANCE，三个平面固定用单通道 GL_R8 + GL_RED
+    const GLenum internalFormat = GL_R8;
+    const GLenum pixelFormat = GL_RED;
+
     auto uploadPlane = [&](GLuint tex, int planeW, int planeH, int lineSize, const void *pixels) {
         glBindTexture(GL_TEXTURE_2D, tex);
 
@@ -251,9 +313,9 @@ void GLVideoWidget::uploadFrame(const AVFrame *f)
             // 视频宽高不保证是 2 的幂，必须 clamp，否则会采样到边缘外的重复内容
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE,
+            glTexImage2D(GL_TEXTURE_2D, 0, internalFormat,
                 planeW, planeH, 0,
-                GL_LUMINANCE, GL_UNSIGNED_BYTE,
+                pixelFormat, GL_UNSIGNED_BYTE,
                 pixels);
         }
         else
@@ -261,7 +323,7 @@ void GLVideoWidget::uploadFrame(const AVFrame *f)
             // 尺寸没变，只覆盖内容，省掉每帧的显存分配
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                 planeW, planeH,
-                GL_LUMINANCE, GL_UNSIGNED_BYTE,
+                pixelFormat, GL_UNSIGNED_BYTE,
                 pixels);
         }
     };

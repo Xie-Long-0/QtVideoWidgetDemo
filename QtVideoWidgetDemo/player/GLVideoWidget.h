@@ -2,6 +2,8 @@
 #include <QOpenGLWidget>
 #include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
+#include <QOpenGLBuffer>
+#include <QOpenGLVertexArrayObject>
 #include <QTimer>
 #include "FrameQueue.h"
 
@@ -32,6 +34,11 @@ private:
     QOpenGLShaderProgram program;
     GLuint texY = 0, texU = 0, texV = 0;
     bool m_programReady = false;
+
+    // core profile 没有默认 VAO，顶点属性必须记录在显式创建的 VAO 上；
+    // 顶点数据固定为全屏 quad，宽高比由 shader 的 scale uniform 调整
+    QOpenGLVertexArrayObject m_vao;
+    QOpenGLBuffer m_vbo{ QOpenGLBuffer::VertexBuffer };
 
     // 纹理尺寸缓存：尺寸不变时走 glTexSubImage2D，避免每帧重新分配显存
     int m_texWidth = 0;
