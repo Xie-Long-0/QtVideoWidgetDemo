@@ -19,25 +19,35 @@ varying vec2 texCoord;
 uniform sampler2D texY;
 uniform sampler2D texU;
 uniform sampler2D texV;
+// YUV 取值范围参数：limited(16-235/16-240) 与 full(0-255) 各一套，
+// 由 updateColorRange() 按帧的 color_range 选择
+uniform float yOffset;
+uniform float yScale;
+uniform float cOffset;
+uniform float cScale;
 
 void main() {
-    float y = texture2D(texY, texCoord).r;
-    float u = texture2D(texU, texCoord).r - 0.5;
-    float v = texture2D(texV, texCoord).r - 0.5;
+    float y = (texture2D(texY, texCoord).r - yOffset) * yScale;
+    float u = (texture2D(texU, texCoord).r - cOffset) * cScale;
+    float v = (texture2D(texV, texCoord).r - cOffset) * cScale;
 
     vec3 rgb;
     rgb.r = y + 1.402 * v;
     rgb.g = y - 0.344 * u - 0.714 * v;
     rgb.b = y + 1.772 * u;
 
-    gl_FragColor = vec4(rgb, 1.0);
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 })";
 
 GLVideoWidget::GLVideoWidget(FrameQueue *q, QWidget *parent)
     : QOpenGLWidget(parent), m_queue(q)
 {
     QTimer *timer = new QTimer(this);
-    connect(timer, &QTimer::timeout, this, [this]() { update(); });
+    // 只在有新帧时才重绘，否则 60Hz 的 update() 是纯耗电的空转
+    connect(timer, &QTimer::timeout, this, [this]() {
+        if (m_queue->hasFrame())
+            update();
+    });
     timer->start(16);
 }
 
@@ -87,18 +97,39 @@ void GLVideoWidget::paintGL()
     if (!m_programReady)
         return;
 
-    AVFrame *f = m_queue->pop();
-    if (f)
+    // 只取最新一帧：解码快于刷新时丢弃中间帧，
+    // 否则队列会稳定积压到上限，延迟随之固定为若干帧
+    AVFrame *latest = nullptr;
+    while (AVFrame *next = m_queue->pop())
+    {
+        if (latest)
+            av_frame_free(&latest);
+        latest = next;
+    }
+
+    if (latest)
     {
         if (m_frame) av_frame_free(&m_frame);
-        m_frame = f;
+        m_frame = latest;
 
         const AVFrame *src = ensureYuv420p(m_frame);
         if (src)
+        {
+            updateColorRange(src);
             uploadFrame(src);
+        }
     }
 
+    // 一帧都没收到过，纹理还没分配，此时画只会是黑屏
+    if (m_texWidth == 0)
+        return;
+
     program.bind();
+
+    program.setUniformValue("yOffset", m_yOffset);
+    program.setUniformValue("yScale", m_yScale);
+    program.setUniformValue("cOffset", m_cOffset);
+    program.setUniformValue("cScale", m_cScale);
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texY);
@@ -194,38 +225,82 @@ const AVFrame *GLVideoWidget::ensureYuv420p(const AVFrame *f)
 
 void GLVideoWidget::uploadFrame(const AVFrame *f)
 {
-    int w = f->width;
-    int h = f->height;
+    const int w = f->width;
+    const int h = f->height;
+    const int cw = w / 2;
+    const int ch = h / 2;
+    const bool resize = (w != m_texWidth || h != m_texHeight);
 
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
+    auto uploadPlane = [&](GLuint tex, int planeW, int planeH, int lineSize, const void *pixels) {
+        glBindTexture(GL_TEXTURE_2D, tex);
+
+        // GL_UNPACK_ROW_LENGTH 的单位是像素；三个平面都是单通道 1 字节/像素，
+        // 所以可以直接用 linesize。用完必须复位，否则会影响后续所有纹理上传
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, lineSize);
+
+        if (resize)
+        {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            // 视频宽高不保证是 2 的幂，必须 clamp，否则会采样到边缘外的重复内容
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE,
+                planeW, planeH, 0,
+                GL_LUMINANCE, GL_UNSIGNED_BYTE,
+                pixels);
+        }
+        else
+        {
+            // 尺寸没变，只覆盖内容，省掉每帧的显存分配
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                planeW, planeH,
+                GL_LUMINANCE, GL_UNSIGNED_BYTE,
+                pixels);
+        }
+    };
+
     // Y
-    glBindTexture(GL_TEXTURE_2D, texY);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, f->linesize[0]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE,
-        w, h, 0,
-        GL_LUMINANCE, GL_UNSIGNED_BYTE,
-        f->data[0]);
-
+    uploadPlane(texY, w, h, f->linesize[0], f->data[0]);
     // U
-    glBindTexture(GL_TEXTURE_2D, texU);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, f->linesize[1]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE,
-        w / 2, h / 2, 0,
-        GL_LUMINANCE, GL_UNSIGNED_BYTE,
-        f->data[1]);
-
+    uploadPlane(texU, cw, ch, f->linesize[1], f->data[1]);
     // V
-    glBindTexture(GL_TEXTURE_2D, texV);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, f->linesize[2]);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE,
-        w / 2, h / 2, 0,
-        GL_LUMINANCE, GL_UNSIGNED_BYTE,
-        f->data[2]);
+    uploadPlane(texV, cw, ch, f->linesize[2], f->data[2]);
+
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+
+    if (resize)
+    {
+        m_texWidth = w;
+        m_texHeight = h;
+    }
+}
+
+// 按帧的色彩范围给出 YUV -> RGB 的映射参数。
+// YUVJ* 语义上就是 full range；其余看 color_range，UNSPECIFIED 依视频标准按 limited 处理
+void GLVideoWidget::updateColorRange(const AVFrame *f)
+{
+    const bool isJFormat = f->format == AV_PIX_FMT_YUVJ420P ||
+                           f->format == AV_PIX_FMT_YUVJ422P ||
+                           f->format == AV_PIX_FMT_YUVJ444P ||
+                           f->format == AV_PIX_FMT_YUVJ440P;
+    const bool fullRange = isJFormat || f->color_range == AVCOL_RANGE_JPEG;
+
+    if (fullRange)
+    {
+        m_yOffset = 0.0f;
+        m_yScale = 1.0f;
+        m_cOffset = 0.5f;
+        m_cScale = 1.0f;
+    }
+    else
+    {
+        // limited: Y 16-235, UV 16-240
+        m_yOffset = 16.0f / 255.0f;
+        m_yScale = 255.0f / 219.0f;
+        m_cOffset = 128.0f / 255.0f;
+        m_cScale = 255.0f / 224.0f;
+    }
 }

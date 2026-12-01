@@ -52,7 +52,14 @@ public:
         return f;
     }
 
+    // 供渲染端判断是否需要重绘，避免没有新帧时的空转
+    bool hasFrame() const
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        return !queue.empty();
+    }
+
 private:
     std::queue<AVFrame *> queue;
-    std::mutex mtx;
+    mutable std::mutex mtx;
 };

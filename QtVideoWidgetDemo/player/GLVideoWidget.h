@@ -30,6 +30,17 @@ private:
     GLuint texY = 0, texU = 0, texV = 0;
     bool m_programReady = false;
 
+    // 纹理尺寸缓存：尺寸不变时走 glTexSubImage2D，避免每帧重新分配显存
+    int m_texWidth = 0;
+    int m_texHeight = 0;
+
+    // YUV -> RGB 的范围参数，full range 与 limited range 各一套
+    float m_yOffset = 0.0f;
+    float m_yScale = 1.0f;
+    float m_cOffset = 0.5f;
+    float m_cScale = 1.0f;
+
     void uploadFrame(const AVFrame *f);
     const AVFrame *ensureYuv420p(const AVFrame *f);
+    void updateColorRange(const AVFrame *f);
 };
