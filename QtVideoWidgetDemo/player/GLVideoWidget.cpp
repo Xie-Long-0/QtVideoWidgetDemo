@@ -143,12 +143,25 @@ void GLVideoWidget::paintGL()
     glBindTexture(GL_TEXTURE_2D, texV);
     program.setUniformValue("texV", 2);
 
+    // 按视频宽高比做 letterbox：窗口比例与视频比例不一致时留黑边，而不是拉伸画面
+    float sx = 1.0f;
+    float sy = 1.0f;
+    if (m_texWidth > 0 && m_texHeight > 0 && height() > 0)
+    {
+        const float videoAspect = float(m_texWidth) / float(m_texHeight);
+        const float widgetAspect = float(width()) / float(height());
+        if (videoAspect > widgetAspect)
+            sy = widgetAspect / videoAspect; // 视频更宽，上下留边
+        else
+            sx = videoAspect / widgetAspect; // 视频更高，左右留边
+    }
+
     // 简单全屏quad
     GLfloat vertices[] = {
-        -1, -1,  0, 1,
-         1, -1,  1, 1,
-        -1,  1,  0, 0,
-         1,  1,  1, 0
+        -sx, -sy,  0, 1,
+         sx, -sy,  1, 1,
+        -sx,  sy,  0, 0,
+         sx,  sy,  1, 0
     };
 
     glEnableVertexAttribArray(0);

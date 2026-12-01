@@ -1,14 +1,21 @@
 #include "RtspDecoder.h"
 #include <QDebug>
+#include <QElapsedTimer>
 #include <cerrno>
 
 extern "C" {
 #include "libavformat/avformat.h"
 #include "libavcodec/avcodec.h"
 #include "libavutil/error.h"
+#include "libswresample/swresample.h"
 }
 
 namespace {
+
+// 音频统一输出的格式：48kHz / 16bit / 立体声交错。
+// 固定成 Windows 上必然被支持的组合，避免依赖设备能力协商
+constexpr int kOutSampleRate = 48000;
+constexpr int kOutChannels = 2;
 
 // 把 FFmpeg 返回码转成可读文本，避免日志里只有裸数字
 QString ffErr(int err)
@@ -42,7 +49,6 @@ void RtspDecoder::run()
     AVDictionary *opts = nullptr;
     av_dict_set(&opts, "rtsp_transport", "tcp", 0);
     av_dict_set(&opts, "fflags", "nobuffer", 0);
-    av_dict_set(&opts, "flags", "low_delay", 0);
     av_dict_set(&opts, "probesize", "409600", 0);
     av_dict_set(&opts, "analyzeduration", "0", 0);
     av_dict_set(&opts, "max_delay", "0", 0);
@@ -110,6 +116,12 @@ void RtspDecoder::run()
         return;
     }
 
+    // 低延迟：让解码器尽快吐帧，而不是攒满一批再输出。
+    // 注意 low_delay 是 codec 的 flag，写在 avformat 的 opts 里不会被识别。
+    // 线程模型选 slice：frame threading 会在内部缓冲多帧，本身就会引入延迟
+    ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    ctx->thread_type = FF_THREAD_SLICE;
+
     ret = avcodec_open2(ctx, codec, nullptr);
     if (ret < 0)
     {
@@ -136,10 +148,59 @@ void RtspDecoder::run()
         return;
     }
 
+    // ---- 音频流（可选，打不开就静音继续，不影响视频）----
+    const int audioIndex = av_find_best_stream(fmt, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    AVCodecContext *actx = nullptr;
+    AVFrame *aframe = nullptr;
+    SwrContext *swr = nullptr;
+    if (audioIndex >= 0)
+    {
+        AVCodecParameters *apar = fmt->streams[audioIndex]->codecpar;
+        const AVCodec *acodec = avcodec_find_decoder(apar->codec_id);
+        if (acodec)
+        {
+            AVCodecContext *tmp = avcodec_alloc_context3(acodec);
+            if (tmp && avcodec_parameters_to_context(tmp, apar) >= 0 &&
+                avcodec_open2(tmp, acodec, nullptr) >= 0)
+            {
+                // 输出声道布局用 av_channel_layout_default 构造：
+                // AV_CHANNEL_LAYOUT_STEREO 是指定初始化器，MSVC 的 C++ 模式不接受
+                AVChannelLayout outLayout{};
+                av_channel_layout_default(&outLayout, kOutChannels);
+
+                ret = swr_alloc_set_opts2(&swr,
+                    &outLayout, AV_SAMPLE_FMT_S16, kOutSampleRate,
+                    &tmp->ch_layout, tmp->sample_fmt, tmp->sample_rate,
+                    0, nullptr);
+                if (ret >= 0 && swr && swr_init(swr) >= 0)
+                {
+                    actx = tmp;
+                    aframe = av_frame_alloc();
+                    qDebug() << "Audio stream" << audioIndex << ", codec:" << acodec->name
+                             << ", rate:" << actx->sample_rate
+                             << ", channels:" << actx->ch_layout.nb_channels
+                             << "-> resampled to" << kOutSampleRate << "Hz S16 stereo";
+                }
+                else
+                {
+                    qWarning() << "Failed to init resampler:" << ffErr(ret);
+                    swr_free(&swr);
+                    avcodec_free_context(&tmp);
+                }
+            }
+            else
+            {
+                qWarning() << "Failed to open audio decoder, continuing without audio";
+                avcodec_free_context(&tmp);
+            }
+        }
+    }
+
     emit opened();
 
     // 取走解码器内部已就绪的帧。receive 返回 EAGAIN/EOF 表示暂时取空了
-    auto drainFrames = [&]() {
+    auto drainFrames = [&]() -> int {
+        int count = 0;
         while (avcodec_receive_frame(ctx, frame) == 0)
         {
             AVFrame *clone = av_frame_clone(frame);
@@ -149,8 +210,51 @@ void RtspDecoder::run()
                 continue;
             }
             m_queue->push(clone);
+            ++count;
+        }
+        return count;
+    };
+
+    // 音频解码：经 swresample 统一转成 48kHz / 16bit / 立体声交错再交给界面线程。
+    // 格式转换、声道映射、重采样都交给 swr，不需要再按 sample_fmt 分支处理
+    auto drainAudio = [&]() {
+        if (!actx || !aframe || !swr)
+            return;
+
+        while (avcodec_receive_frame(actx, aframe) == 0)
+        {
+            if (aframe->nb_samples <= 0)
+                continue;
+
+            // 输出样本数要算上 swr 内部残留的重采样延迟，否则每帧都会丢尾巴
+            const int outN = static_cast<int>(av_rescale_rnd(
+                swr_get_delay(swr, actx->sample_rate) + aframe->nb_samples,
+                kOutSampleRate, actx->sample_rate, AV_ROUND_UP));
+            if (outN <= 0)
+                continue;
+
+            QByteArray pcm(outN * kOutChannels * 2, Qt::Uninitialized);
+            uint8_t *outPlanes[1] = { reinterpret_cast<uint8_t *>(pcm.data()) };
+
+            // swr_convert 的输入参数是 const uint8_t**，这里必须用 C 风格转换：
+            // reinterpret_cast 会报"丢失限定符"，const_cast 又不能跨多级指针
+            const int converted = swr_convert(swr, outPlanes, outN,
+                (const uint8_t **)aframe->extended_data, aframe->nb_samples);
+            if (converted <= 0)
+                continue;
+
+            pcm.resize(converted * kOutChannels * 2);
+            emit audioDataReady(pcm);
         }
     };
+
+    bool eof = false;
+
+    // 看门狗：连接还在但长时间收不到帧（TCP 半开、服务端卡住）时，
+    // av_read_frame 只会反复失败重试，界面会一直停在黑屏，必须主动报错
+    constexpr qint64 kNoFrameTimeoutMs = 5000;
+    QElapsedTimer sinceLastFrame;
+    sinceLastFrame.start();
 
     while (m_running.load())
     {
@@ -160,13 +264,21 @@ void RtspDecoder::run()
             // 流正常结束就退出线程，否则会一直空转重试
             if (ret == AVERROR_EOF)
             {
-                qDebug() << "Stream EOF, flushing decoder for" << m_url;
-                // 送一个空包进入 flush 模式，把解码器缓冲里剩余的帧冲出来，
-                // 否则流的最后几帧（B 帧场景尤其明显）会留在解码器里丢掉
-                avcodec_send_packet(ctx, nullptr);
-                drainFrames();
+                qDebug() << "Stream EOF, flushing decoders for" << m_url;
+                eof = true;
                 break;
             }
+
+            if (sinceLastFrame.elapsed() > kNoFrameTimeoutMs)
+            {
+                qCritical() << "No frame for" << sinceLastFrame.elapsed() << "ms, giving up on" << m_url
+                            << ":" << ffErr(ret);
+                emit errorOccurred(QString::fromUtf8("%1 秒内没有收到视频帧，连接可能已中断（%2）")
+                                       .arg(kNoFrameTimeoutMs / 1000)
+                                       .arg(ffErr(ret)));
+                break;
+            }
+
             QThread::msleep(10); // 等待一段时间再尝试读取，避免CPU占用过高
             continue;
         }
@@ -184,15 +296,43 @@ void RtspDecoder::run()
 
             if (ret < 0)
                 qWarning() << "avcodec_send_packet failed for" << m_url << ":" << ffErr(ret);
-            else
-                drainFrames();
+            else if (drainFrames() > 0)
+                sinceLastFrame.restart();
+        }
+        else if (actx && pkt->stream_index == audioIndex)
+        {
+            ret = avcodec_send_packet(actx, pkt);
+            if (ret == AVERROR(EAGAIN))
+            {
+                drainAudio();
+                ret = avcodec_send_packet(actx, pkt);
+            }
+            if (ret >= 0)
+                drainAudio();
         }
         av_packet_unref(pkt);
+    }
+
+    // 正常结束时把两个解码器缓冲里剩下的帧冲出来，
+    // 否则流的最后几帧（B 帧场景尤其明显）会随 context 释放丢掉
+    if (eof)
+    {
+        avcodec_send_packet(ctx, nullptr);
+        drainFrames();
+
+        if (actx)
+        {
+            avcodec_send_packet(actx, nullptr);
+            drainAudio();
+        }
     }
 
     qDebug() << "Decoder thread exiting";
     av_packet_free(&pkt);
     av_frame_free(&frame);
+    if (swr) swr_free(&swr);
+    if (aframe) av_frame_free(&aframe);
+    if (actx) avcodec_free_context(&actx);
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt);
 

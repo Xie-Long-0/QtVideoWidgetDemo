@@ -6,6 +6,8 @@
 #include "player/RtspDecoder.h"
 
 class GLVideoWidget;
+class AudioBuffer;
+class QAudioOutput;
 
 class QtVideoWidgetDemo : public QWidget
 {
@@ -25,10 +27,17 @@ private:
     void setInfo(const QString &text, bool isError = false);
     void showError(const QString &message);
 
+    // 音频输出懒创建：流里没有音频时不去占用音频设备
+    void ensureAudioOutput();
+    void stopAudio();
+
     Ui::QtVideoWidgetDemoClass ui;
     // 成员按声明逆序销毁：decoder -> queue，
     // 保证使用队列的一方先于队列本身消失
     std::unique_ptr<FrameQueue> m_queue{std::make_unique<FrameQueue>()};
     std::unique_ptr<RtspDecoder> m_decoder;
     GLVideoWidget *m_videoWidget = nullptr;
+
+    AudioBuffer *m_audioBuffer = nullptr;
+    QAudioOutput *m_audioOutput = nullptr;
 };

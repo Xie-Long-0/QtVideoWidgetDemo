@@ -23,6 +23,8 @@ signals:
     void errorOccurred(const QString &message);
     // 线程正常退出（EOF 或被 stop）；失败路径只发 errorOccurred
     void finished();
+    // 解码后的 PCM：48kHz / 16bit / 立体声交错。没有音频流时不会发出
+    void audioDataReady(const QByteArray &pcm);
 
 protected:
     void run() override;

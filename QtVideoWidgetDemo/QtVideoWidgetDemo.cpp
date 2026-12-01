@@ -1,7 +1,11 @@
 #include "QtVideoWidgetDemo.h"
 #include <QDebug>
 #include <QHBoxLayout>
+#include <QAudioDeviceInfo>
+#include <QAudioFormat>
+#include <QAudioOutput>
 
+#include "player/AudioBuffer.h"
 #include "player/GLVideoWidget.h"
 
 QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
@@ -72,11 +76,19 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
         }
     });
 
+    connect(m_decoder.get(), &RtspDecoder::audioDataReady, this, [this](const QByteArray &pcm) {
+        ensureAudioOutput();
+        if (m_audioBuffer)
+            m_audioBuffer->append(pcm);
+    });
+
     m_decoder->start();
 }
 
 void QtVideoWidgetDemo::stopPlayback()
 {
+    stopAudio();
+
     if (!m_decoder)
         return;
 
@@ -93,6 +105,52 @@ void QtVideoWidgetDemo::stopPlayback()
     }
 
     m_decoder.reset();
+}
+
+void QtVideoWidgetDemo::ensureAudioOutput()
+{
+    if (m_audioOutput)
+        return;
+
+    QAudioFormat format;
+    format.setSampleRate(48000);
+    format.setChannelCount(2);
+    format.setSampleSize(16);
+    format.setCodec(QString::fromUtf8("audio/pcm"));
+    format.setByteOrder(QAudioFormat::LittleEndian);
+    format.setSampleType(QAudioFormat::SignedInt);
+
+    const QAudioDeviceInfo info(QAudioDeviceInfo::defaultOutputDevice());
+    if (!info.isFormatSupported(format))
+    {
+        qWarning() << "48kHz/16bit/stereo not supported by default output device, audio disabled";
+        return;
+    }
+
+    m_audioBuffer = new AudioBuffer(this);
+    m_audioBuffer->open(QIODevice::ReadOnly);
+
+    m_audioOutput = new QAudioOutput(format, this);
+    // 默认 buffer 偏大（约 0.5s），实时流压到 200ms 以降低听感延迟
+    m_audioOutput->setBufferSize(48000 * 2 * 2 / 5);
+    m_audioOutput->start(m_audioBuffer);
+}
+
+void QtVideoWidgetDemo::stopAudio()
+{
+    if (m_audioOutput)
+    {
+        m_audioOutput->stop();
+        m_audioOutput->deleteLater();
+        m_audioOutput = nullptr;
+    }
+
+    if (m_audioBuffer)
+    {
+        m_audioBuffer->clear();
+        m_audioBuffer->deleteLater();
+        m_audioBuffer = nullptr;
+    }
 }
 
 void QtVideoWidgetDemo::setInfo(const QString &text, bool isError)
