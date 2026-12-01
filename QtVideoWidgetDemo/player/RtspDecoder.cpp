@@ -1,5 +1,6 @@
 #include "RtspDecoder.h"
 #include <QDebug>
+#include <cerrno>
 
 extern "C" {
 #include "libavformat/avformat.h"
@@ -137,6 +138,20 @@ void RtspDecoder::run()
 
     emit opened();
 
+    // 取走解码器内部已就绪的帧。receive 返回 EAGAIN/EOF 表示暂时取空了
+    auto drainFrames = [&]() {
+        while (avcodec_receive_frame(ctx, frame) == 0)
+        {
+            AVFrame *clone = av_frame_clone(frame);
+            if (!clone)
+            {
+                qWarning() << "av_frame_clone failed, dropping frame";
+                continue;
+            }
+            m_queue->push(clone);
+        }
+    };
+
     while (m_running.load())
     {
         ret = av_read_frame(fmt, pkt);
@@ -145,7 +160,11 @@ void RtspDecoder::run()
             // 流正常结束就退出线程，否则会一直空转重试
             if (ret == AVERROR_EOF)
             {
-                qDebug() << "Stream EOF, decoder stopping for" << m_url;
+                qDebug() << "Stream EOF, flushing decoder for" << m_url;
+                // 送一个空包进入 flush 模式，把解码器缓冲里剩余的帧冲出来，
+                // 否则流的最后几帧（B 帧场景尤其明显）会留在解码器里丢掉
+                avcodec_send_packet(ctx, nullptr);
+                drainFrames();
                 break;
             }
             QThread::msleep(10); // 等待一段时间再尝试读取，避免CPU占用过高
@@ -154,19 +173,19 @@ void RtspDecoder::run()
 
         if (pkt->stream_index == videoIndex)
         {
-            if (avcodec_send_packet(ctx, pkt) == 0)
+            ret = avcodec_send_packet(ctx, pkt);
+            // EAGAIN 表示解码器输入队列已满，必须先把已解码的帧取走再重发，
+            // 否则这个包会被直接 unref 丢掉
+            if (ret == AVERROR(EAGAIN))
             {
-                while (avcodec_receive_frame(ctx, frame) == 0)
-                {
-                    AVFrame *clone = av_frame_clone(frame);
-                    if (!clone)
-                    {
-                        qWarning() << "av_frame_clone failed, dropping frame";
-                        continue;
-                    }
-                    m_queue->push(clone);
-                }
+                drainFrames();
+                ret = avcodec_send_packet(ctx, pkt);
             }
+
+            if (ret < 0)
+                qWarning() << "avcodec_send_packet failed for" << m_url << ":" << ffErr(ret);
+            else
+                drainFrames();
         }
         av_packet_unref(pkt);
     }
