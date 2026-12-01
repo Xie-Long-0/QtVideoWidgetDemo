@@ -25,9 +25,17 @@ QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
     layout->addWidget(m_videoWidget);
 
     connect(ui.btn_play, &QPushButton::clicked, this, &QtVideoWidgetDemo::onBtnPlayClicked);
+    connect(ui.btn_stop, &QPushButton::clicked, this, [=]() {
+        stopPlayback();
+        setInfo(QString::fromUtf8("未播放"));
+        ui.stackedWidget->setCurrentWidget(ui.page_empty);
+        ui.btn_stop->setEnabled(false);
+        ui.btn_play->setEnabled(true);
+    });
 
     setInfo(QString::fromUtf8("未播放"));
     ui.stackedWidget->setCurrentWidget(ui.page_empty);
+    ui.btn_stop->setEnabled(false);
 }
 
 QtVideoWidgetDemo::~QtVideoWidgetDemo()
@@ -66,17 +74,19 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
             ui.comboBox_url->insertItem(0, url);
 
         ui.stackedWidget->setCurrentWidget(ui.page_player);
-        ui.btn_play->setEnabled(true);
+        ui.btn_stop->setEnabled(true);
     });
 
     connect(m_decoder.get(), &RtspDecoder::errorOccurred, this, [this](const QString &message) {
         showError(message);
         ui.btn_play->setEnabled(true);
+        ui.btn_stop->setEnabled(false);
     });
 
     connect(m_decoder.get(), &RtspDecoder::finished, this, [this]() {
         // 走到这里说明流是自然结束的；主动停止时 stopPlayback 已断开信号
         ui.btn_play->setEnabled(true);
+        ui.btn_stop->setEnabled(false);
         if (ui.stackedWidget->currentWidget() == ui.page_player)
         {
             ui.stackedWidget->setCurrentWidget(ui.page_empty);
