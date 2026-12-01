@@ -1,9 +1,10 @@
 #include "QtVideoWidgetDemo.h"
 #include <QDebug>
 #include <QHBoxLayout>
-#include <QAudioDeviceInfo>
+#include <QMediaDevices>
+#include <QAudioDevice>
 #include <QAudioFormat>
-#include <QAudioOutput>
+#include <QAudioSink>
 
 #include "player/AudioBuffer.h"
 #include "player/GLVideoWidget.h"
@@ -116,37 +117,36 @@ void QtVideoWidgetDemo::stopPlayback()
 
 void QtVideoWidgetDemo::ensureAudioOutput()
 {
-    if (m_audioOutput)
+    if (m_audioSink)
         return;
 
+    // Qt6 的 QAudioFormat 只描述采样率/声道/样本格式，不再有 codec/字节序字段，
+    // 16bit 定点 PCM 统一用 SampleFormat::Int16 表达（主机字节序）
     QAudioFormat format;
     format.setSampleRate(48000);
     format.setChannelCount(2);
-    format.setSampleSize(16);
-    format.setCodec(QString::fromUtf8("audio/pcm"));
-    format.setByteOrder(QAudioFormat::LittleEndian);
-    format.setSampleType(QAudioFormat::SignedInt);
+    format.setSampleFormat(QAudioFormat::Int16);
 
-    const QAudioDeviceInfo info(QAudioDeviceInfo::defaultOutputDevice());
-    if (!info.isFormatSupported(format))
+    const QAudioDevice device = QMediaDevices::defaultAudioOutput();
+    if (device.isNull() || !device.isFormatSupported(format))
     {
         qWarning() << "48kHz/16bit/stereo not supported by default output device, audio disabled";
         return;
     }
 
-    m_audioOutput = new QAudioOutput(format, this);
+    m_audioSink = new QAudioSink(device, format, this);
     // 默认 buffer 偏大（约 0.5s），实时流压到 200ms 以降低听感延迟
-    m_audioOutput->setBufferSize(48000 * 2 * 2 / 5);
-    m_audioOutput->start(m_audioBuffer);
+    m_audioSink->setBufferSize(AudioBuffer::kBytesPerSecond / 5);
+    m_audioSink->start(m_audioBuffer);
 }
 
 void QtVideoWidgetDemo::stopAudio()
 {
-    if (m_audioOutput)
+    if (m_audioSink)
     {
-        m_audioOutput->stop();
-        m_audioOutput->deleteLater();
-        m_audioOutput = nullptr;
+        m_audioSink->stop();
+        m_audioSink->deleteLater();
+        m_audioSink = nullptr;
     }
 
     // 缓冲本身常驻（它同时是主时钟），只把内容与时钟状态复位

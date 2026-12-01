@@ -7,7 +7,7 @@
 
 class GLVideoWidget;
 class AudioBuffer;
-class QAudioOutput;
+class QAudioSink;
 
 class QtVideoWidgetDemo : public QWidget
 {
@@ -39,5 +39,5 @@ private:
     GLVideoWidget *m_videoWidget = nullptr;
 
     AudioBuffer *m_audioBuffer = nullptr;
-    QAudioOutput *m_audioOutput = nullptr;
+    QAudioSink *m_audioSink = nullptr;
 };

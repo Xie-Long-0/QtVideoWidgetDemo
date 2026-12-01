@@ -6,7 +6,7 @@
 #include <QDebug>
 #include <cstring>
 
-// QAudioOutput 的拉取源：解码线程写入，音频输出线程读取。
+// QAudioSink 的拉取源：解码线程写入，音频输出线程读取。
 // 同时承担主时钟：写入时记录"已解码到的音频时间"，读取时减去尚未播出的字节，
 // 得到当前正在播放的位置，供视频端对齐 PTS
 class AudioBuffer : public QIODevice
@@ -26,9 +26,11 @@ public:
             QMutexLocker lock(&m_mutex);
 
             // 限制积压：解码快于播放时，缓冲无限增长会变成"越听越延迟"。
-            // 200ms 足够吸收抖动，又不会让延迟堆起来
-            constexpr int kMaxBytes = kBytesPerSecond / 5;
-            const int overflow = m_buffer.size() + pcm.size() - kMaxBytes;
+            // 200ms 足够吸收抖动，又不会让延迟堆起来。
+            // Qt6 起 QByteArray::size() 返回 qsizetype（64 位），溢出量按同类型算，
+            // 避免落到 int 上截断
+            constexpr qsizetype kMaxBytes = kBytesPerSecond / 5;
+            const qsizetype overflow = m_buffer.size() + pcm.size() - kMaxBytes;
             if (overflow > 0)
             {
                 qWarning() << "AudioBuffer overflow, dropping" << overflow << "bytes";
@@ -37,7 +39,7 @@ public:
             m_buffer.append(pcm);
         }
 
-        // QAudioOutput 的 pull 模式靠 readyRead 触发读取，不通知就不会播
+        // QAudioSink 的 pull 模式靠 readyRead 触发读取，不通知就不会播
         emit readyRead();
     }
 
@@ -76,7 +78,7 @@ public:
     qint64 bytesAvailable() const override
     {
         QMutexLocker lock(&m_mutex);
-        return m_buffer.size() + QIODevice::bytesAvailable();
+        return static_cast<qint64>(m_buffer.size()) + QIODevice::bytesAvailable();
     }
 
 protected:
@@ -84,12 +86,12 @@ protected:
     {
         QMutexLocker lock(&m_mutex);
 
-        const qint64 n = qMin<qint64>(maxlen, m_buffer.size());
+        const qint64 n = qMin<qint64>(maxlen, static_cast<qint64>(m_buffer.size()));
         if (n <= 0)
             return 0;
 
         std::memcpy(out, m_buffer.constData(), static_cast<size_t>(n));
-        m_buffer.remove(0, static_cast<int>(n));
+        m_buffer.remove(0, static_cast<qsizetype>(n));
         return n;
     }
 

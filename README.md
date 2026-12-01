@@ -1,17 +1,17 @@
 # QtVideoWidgetDemo
 
-此项目为Qt RTSP视频播放器demo，使用FFmpeg库进行解码，使用QtOpenGL进行渲染。
+此项目为 Qt RTSP 视频播放器 demo，使用 FFmpeg 库进行解码，使用 QtOpenGL 进行渲染。
 
 此构建适用于以下环境：
-- MSVC 2017 (v141) Win32 build
-- Qt 5.15.2 / Qt 5.12.10
-- FFmpeg Win32 build
+- MSVC v143/v145，x64
+- Qt 6.8.3 msvc2022_64，最低兼容 Qt 6.5
+- C++17
+- FFmpeg 8.0 x64
+
 ```
-  libavutil      58.12.100
-  libavcodec     60.15.100
-  libavformat    60. 5.100
-  libavdevice    60. 2.100
-  libavfilter     9. 8.101
-  libswscale      7. 3.100
-  libswresample   4.11.100
+  libavutil      60. 8.100
+  libavcodec     62.11.100
+  libavformat    62. 3.101
+  libswscale      9. 1.100
+  libswresample   6. 1.100
 ```
