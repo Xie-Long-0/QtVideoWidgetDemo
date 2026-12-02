@@ -44,6 +44,29 @@
       </widget>
      </item>
      <item>
+      <widget class="QComboBox" name="combo_render">
+       <property name="minimumSize">
+        <size>
+         <width>200</width>
+         <height>28</height>
+        </size>
+       </property>
+       <property name="toolTip">
+        <string>选择视频渲染方式</string>
+       </property>
+       <item>
+        <property name="text">
+         <string>OpenGL（FFmpeg 解码）</string>
+        </property>
+       </item>
+       <item>
+        <property name="text">
+         <string>Qt 内置（QMediaPlayer）</string>
+        </property>
+       </item>
+      </widget>
+     </item>
+     <item>
       <widget class="QPushButton" name="btn_play">
        <property name="minimumSize">
         <size>
@@ -72,7 +95,7 @@
     </layout>
    </item>
    <item>
-    <widget class="QStackedWidget" name="stackedWidget">
+    <widget class="QStackedWidget" name="stacked_main">
      <widget class="QWidget" name="page_empty">
       <layout class="QVBoxLayout" name="verticalLayout_2">
        <item>
@@ -87,7 +110,28 @@
        </item>
       </layout>
      </widget>
-     <widget class="QWidget" name="page_player"/>
+     <widget class="QWidget" name="page_player">
+      <layout class="QVBoxLayout" name="verticalLayout_3">
+       <property name="spacing">
+        <number>0</number>
+       </property>
+       <property name="leftMargin">
+        <number>0</number>
+       </property>
+       <property name="topMargin">
+        <number>0</number>
+       </property>
+       <property name="rightMargin">
+        <number>0</number>
+       </property>
+       <property name="bottomMargin">
+        <number>0</number>
+       </property>
+       <item>
+        <widget class="QStackedWidget" name="stacked_player"/>
+       </item>
+      </layout>
+     </widget>
     </widget>
    </item>
   </layout>

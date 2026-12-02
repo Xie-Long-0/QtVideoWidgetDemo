@@ -118,12 +118,14 @@
     <QtUic Include="QtVideoWidgetDemo.ui" />
     <QtMoc Include="QtVideoWidgetDemo.h" />
     <ClCompile Include="player\GLVideoWidget.cpp" />
+    <ClCompile Include="player\QtMediaPlayerWidget.cpp" />
     <ClCompile Include="player\RtspDecoder.cpp" />
     <ClCompile Include="QtVideoWidgetDemo.cpp" />
     <ClCompile Include="main.cpp" />
   </ItemGroup>
   <ItemGroup>
     <QtMoc Include="player\AudioBuffer.h" />
+    <QtMoc Include="player\QtMediaPlayerWidget.h" />
     <ClInclude Include="player\FrameQueue.h" />
     <ClInclude Include="player\GLVideoWidget.h" />
     <QtMoc Include="player\RtspDecoder.h" />

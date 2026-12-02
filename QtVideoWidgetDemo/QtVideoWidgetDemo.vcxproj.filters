@@ -49,6 +49,9 @@
     <ClCompile Include="player\GLVideoWidget.cpp">
       <Filter>player</Filter>
     </ClCompile>
+    <ClCompile Include="player\QtMediaPlayerWidget.cpp">
+      <Filter>player</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="player\FrameQueue.h">
@@ -63,6 +66,9 @@
   </ItemGroup>
   <ItemGroup>
     <QtMoc Include="player\RtspDecoder.h">
+      <Filter>player</Filter>
+    </QtMoc>
+    <QtMoc Include="player\QtMediaPlayerWidget.h">
       <Filter>player</Filter>
     </QtMoc>
   </ItemGroup>

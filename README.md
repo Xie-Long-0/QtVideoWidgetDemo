@@ -16,6 +16,14 @@
   libswresample   6. 1.100
 ```
 
+## 播放方式
+
+界面顶部下拉框切换两条播放路径，地址栏同时接受 `rtsp://…` 与本地文件路径：
+
+- **OpenGL（FFmpeg 解码）**：自研 `RtspDecoder` + `GLVideoWidget`，3.3 core 渲染。
+- **Qt 内置（QMediaPlayer）**：`QMediaPlayer` + `QVideoWidget`，走 Qt Multimedia 后端
+  （本机装的是 FFmpeg 后端插件，可用环境变量 `QT_MEDIA_BACKEND=ffmpeg|windows` 指定）。
+
 ## 渲染要求
 
 OpenGL 3.3 core：`main()` 在 `QApplication` 之前把默认 `QSurfaceFormat` 设为 3.3

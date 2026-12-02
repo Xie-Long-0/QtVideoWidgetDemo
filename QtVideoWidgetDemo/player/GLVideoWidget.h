@@ -17,6 +17,10 @@ public:
     GLVideoWidget(FrameQueue *q, AudioBuffer *audio, QWidget *parent = nullptr);
     ~GLVideoWidget();
 
+    // 每次开始新一次播放时调用：丢掉上一轮残留帧与同步状态，
+    // 否则上一轮的"退化到最新帧"标志会带到下一个文件
+    void resetPlaybackState();
+
 protected:
     void initializeGL() override;
     void paintGL() override;
@@ -52,6 +56,11 @@ private:
 
     // 连续等待同一帧的次数，用于发现"PTS 与音频时钟不在同一时间轴"的异常
     int m_waitCount = 0;
+
+    // 音视频时间轴整体错位（非交错 MP4：一个 track 的包整体排在另一个之后）时，
+    // 按音频时钟不是全丢帧就是永久等待，这里退化到"只显示最新帧"
+    int m_desyncCount = 0;
+    bool m_useLatestOnly = false;
 
     void uploadFrame(const AVFrame *f);
     const AVFrame *ensureYuv420p(const AVFrame *f);

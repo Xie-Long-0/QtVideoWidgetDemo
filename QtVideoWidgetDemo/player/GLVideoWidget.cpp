@@ -1,5 +1,6 @@
 #include "GLVideoWidget.h"
 #include <QDebug>
+#include <QSurfaceFormat>
 
 #include "AudioBuffer.h"
 
@@ -58,6 +59,16 @@ void main() {
 GLVideoWidget::GLVideoWidget(FrameQueue *q, AudioBuffer *audio, QWidget *parent)
     : QOpenGLWidget(parent), m_queue(q), m_audio(audio)
 {
+    // 渲染路径依赖 3.3 core（GLSL 330 + VAO）。除了 QApplication 之前的
+    // setDefaultFormat，这里再显式设置一次：控件被单独复用（测试程序、别的窗口）
+    // 时也不会悄悄退回兼容 profile
+    QSurfaceFormat format;
+    format.setVersion(3, 3);
+    format.setProfile(QSurfaceFormat::CoreProfile);
+    format.setDepthBufferSize(0);
+    format.setStencilBufferSize(0);
+    setFormat(format);
+
     QTimer *timer = new QTimer(this);
     // 只在有新帧时才重绘，否则 60Hz 的 update() 是纯耗电的空转
     connect(timer, &QTimer::timeout, this, [this]() {
@@ -162,6 +173,19 @@ void GLVideoWidget::initializeGL()
     glGenTextures(1, &texY);
     glGenTextures(1, &texU);
     glGenTextures(1, &texV);
+}
+
+void GLVideoWidget::resetPlaybackState()
+{
+    if (m_frame)
+        av_frame_free(&m_frame);
+    m_frame = nullptr;
+    m_useLatestOnly = false;
+    m_desyncCount = 0;
+    m_waitCount = 0;
+    // 尺寸归零：新一帧上传前不画上一轮的残留画面
+    m_texWidth = 0;
+    m_texHeight = 0;
 }
 
 void GLVideoWidget::paintGL()
@@ -402,6 +426,28 @@ void GLVideoWidget::takeLatestFrame()
 
 void GLVideoWidget::takeFrameByClock(qint64 clockUs)
 {
+    if (m_useLatestOnly)
+    {
+        takeLatestFrame();
+        return;
+    }
+
+    // 单帧落后超过 1 秒：不是抖动，而是两路时间轴整体错开
+    // （非交错 MP4 里音频段整体排在视频段之前时会这样）。直接退化，
+    // 不等累计 60 次丢帧，否则开头几秒会一直是黑屏
+    const AVFrame *probe = m_queue->peek();
+    if (probe && probe->pts != AV_NOPTS_VALUE && clockUs - probe->pts > 1000000)
+    {
+        m_useLatestOnly = true;
+        qWarning() << "Video lags audio clock by" << (clockUs - probe->pts) / 1000
+                   << "ms, falling back to latest-frame mode";
+    }
+    if (m_useLatestOnly)
+    {
+        takeLatestFrame();
+        return;
+    }
+
     // 1) 丢掉已经明显落后于主时钟的帧，避免延迟越积越大
     int dropped = 0;
     while (dropped < 8)
@@ -419,6 +465,30 @@ void GLVideoWidget::takeFrameByClock(qint64 clockUs)
     if (dropped > 0)
         qDebug() << "Dropped" << dropped << "video frames behind audio clock";
 
+    // 连续 60 次 tick 都在丢帧，说明不是单帧抖动，而是两路时间轴整体错开
+    // （非交错 MP4：一个 track 的包整体排在另一个之后，实测有文件前 1 秒全是
+    // 音频包，音频时钟领先视频 1 秒）。继续按音频时钟只会一直丢到 EOF，
+    // 这里退化为"只显示最新帧"，播放速度由解码端的实时节流保证
+    if (dropped > 0)
+    {
+        if (++m_desyncCount > 60)
+        {
+            m_useLatestOnly = true;
+            qWarning() << "Audio/video timeline mismatch, falling back to latest-frame mode";
+        }
+    }
+    else if (m_queue->hasFrame())
+    {
+        // 有帧且不需要丢，才算恢复正常；队列空（解码还没产出）时保持计数，
+        // 否则"丢一帧→空 tick→丢一帧"永远累计不到阈值
+        m_desyncCount = 0;
+    }
+    if (m_useLatestOnly)
+    {
+        takeLatestFrame();
+        return;
+    }
+
     // 2) 队首还没到显示时间就保留上一帧，等下一次 tick
     const AVFrame *head = m_queue->peek();
     if (!head)
@@ -427,11 +497,12 @@ void GLVideoWidget::takeFrameByClock(qint64 clockUs)
     if (head->pts != AV_NOPTS_VALUE && head->pts - clockUs > kWaitThresholdUs)
     {
         // 连续等同一帧太久，说明视频 PTS 与音频时钟不在同一时间轴，
-        // 继续严格对齐只会永久黑屏，退化为显示最新帧
+        // 继续严格对齐只会永久黑屏，同样退化为"只显示最新帧"
         if (++m_waitCount > 60)
         {
             m_waitCount = 0;
-            qWarning() << "Video PTS never catches up with audio clock, falling back";
+            m_useLatestOnly = true;
+            qWarning() << "Video PTS never catches up with audio clock, falling back to latest-frame mode";
             takeLatestFrame();
         }
         return;

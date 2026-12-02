@@ -53,13 +53,22 @@ void RtspDecoder::run()
     fmt->interrupt_callback.opaque = this;
 
     AVDictionary *opts = nullptr;
-    av_dict_set(&opts, "rtsp_transport", "tcp", 0);
-    av_dict_set(&opts, "fflags", "nobuffer", 0);
-    av_dict_set(&opts, "probesize", "409600", 0);
-    av_dict_set(&opts, "analyzeduration", "0", 0);
-    av_dict_set(&opts, "max_delay", "0", 0);
-    // rtsp 的 timeout 单位是微秒；不设时断网会一直阻塞到系统默认超时
-    av_dict_set(&opts, "timeout", "5000000", 0);
+    // 以下都是给 RTSP 低延迟调优的选项，只对网络输入生效：
+    // fflags=nobuffer 会破坏 MP4 的 edit list——实测同一文件加 nobuffer 后
+    // 音频包时间戳整体从 0 漂移到 1.0027s，视频仍从 0 开始，音频时钟与视频 PTS
+    // 错开 1 秒，视频帧全被判为落后而丢弃（黑屏）。
+    // 本地文件用 demuxer 默认行为，analyzeduration=0 也不会导致流信息不全
+    const bool networkInput = m_url.contains(QString::fromUtf8("://"));
+    if (networkInput)
+    {
+        av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+        av_dict_set(&opts, "fflags", "nobuffer", 0);
+        av_dict_set(&opts, "probesize", "409600", 0);
+        av_dict_set(&opts, "analyzeduration", "0", 0);
+        av_dict_set(&opts, "max_delay", "0", 0);
+        // rtsp 的 timeout 单位是微秒；不设时断网会一直阻塞到系统默认超时
+        av_dict_set(&opts, "timeout", "5000000", 0);
+    }
 
     int ret = avformat_open_input(&fmt, m_url.toUtf8().constData(), nullptr, &opts);
     // 无论成败，opts 里未消费的选项都要释放；open 失败时 fmt 已被内部置空
@@ -207,6 +216,15 @@ void RtspDecoder::run()
     // 取走解码器内部已就绪的帧。receive 返回 EAGAIN/EOF 表示暂时取空了
     // 视频帧的 PTS 统一换算到微秒，供渲染端与音频时钟对齐
     const AVRational videoTimeBase = fmt->streams[videoIndex]->time_base;
+
+    // 点播文件（可 seek）的读取速度远快于实时：不节流时几秒钟就能把整个文件读完，
+    // 队列被填满丢帧、紧跟着 EOF，表现出来就是"播几秒就停"。
+    // RTSP 流按实时到达（pb 不可 seek），不走这条路径
+    const bool paceToRealTime = fmt->pb && (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL);
+    qint64 baseDtsUs = AV_NOPTS_VALUE;
+    QElapsedTimer playClock;
+    playClock.start();
+
     auto drainFrames = [&]() -> int {
         int count = 0;
         while (avcodec_receive_frame(ctx, frame) == 0)
@@ -304,6 +322,47 @@ void RtspDecoder::run()
 
             QThread::msleep(10); // 等待一段时间再尝试读取，避免CPU占用过高
             continue;
+        }
+
+        // 点播文件按"当前包所在流"的时间戳节流，音频包与视频包都要节流。
+        // 只节流一路会在包交错不均匀时跑飞：实测某个文件前 1 秒全是音频包，
+        // 只节流视频会让音频时钟瞬间冲到 1 秒，视频帧全被判为落后而丢弃（黑屏）；
+        // 反过来视频包集中、音频包偏后时，音频时钟跟不上视频 PTS，首帧要等很久
+        if (paceToRealTime)
+        {
+            const AVRational pktBase = fmt->streams[pkt->stream_index]->time_base;
+            const int64_t ts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+            if (ts != AV_NOPTS_VALUE)
+            {
+                const qint64 pktUs = av_rescale_q(ts, pktBase, kMicrosecondBase);
+                if (baseDtsUs == AV_NOPTS_VALUE)
+                {
+                    baseDtsUs = pktUs;
+                }
+                else
+                {
+                    qint64 aheadUs = (pktUs - baseDtsUs) - playClock.elapsed() * 1000;
+                    // 时间轴跳变（超前超过 1 秒）时重置基准，避免按错误基准长时间睡眠
+                    if (aheadUs > 1000000)
+                    {
+                        baseDtsUs = pktUs - playClock.elapsed() * 1000;
+                        aheadUs = 0;
+                    }
+
+                    // 分段睡，保证 stop() 能在 20ms 级别打断
+                    while (aheadUs > 0 && m_running.load())
+                    {
+                        const qint64 stepUs = qMin(aheadUs, qint64(20000));
+                        QThread::usleep(static_cast<unsigned long>(stepUs));
+                        aheadUs -= stepUs;
+                    }
+                    if (!m_running.load())
+                    {
+                        av_packet_unref(pkt);
+                        break;
+                    }
+                }
+            }
         }
 
         if (pkt->stream_index == videoIndex)

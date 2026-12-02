@@ -1,6 +1,8 @@
 #include "QtVideoWidgetDemo.h"
 #include <QDebug>
 #include <QHBoxLayout>
+#include <QStackedWidget>
+#include <QUrl>
 #include <QMediaDevices>
 #include <QAudioDevice>
 #include <QAudioFormat>
@@ -8,6 +10,7 @@
 
 #include "player/AudioBuffer.h"
 #include "player/GLVideoWidget.h"
+#include "player/QtMediaPlayerWidget.h"
 
 QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
     : QWidget(parent)
@@ -19,22 +22,27 @@ QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
     m_audioBuffer = new AudioBuffer(this);
     m_audioBuffer->open(QIODevice::ReadOnly);
 
-    m_videoWidget = new GLVideoWidget(m_queue.get(), m_audioBuffer, ui.page_player);
-    QHBoxLayout *layout = new QHBoxLayout(ui.page_player);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->addWidget(m_videoWidget);
+    // 两种渲染控件放进同一个 stack：切换只改当前页，不重建对象，
+    // 也避免 GL 控件在没选它的时候就初始化 context
+    m_videoWidget = new GLVideoWidget(m_queue.get(), m_audioBuffer, ui.stacked_player);
+    m_qtPlayer = new QtMediaPlayerWidget(ui.stacked_player);
+    ui.stacked_player->addWidget(m_videoWidget);
+    ui.stacked_player->addWidget(m_qtPlayer);
+    ui.stacked_player->setCurrentWidget(m_videoWidget);
 
     connect(ui.btn_play, &QPushButton::clicked, this, &QtVideoWidgetDemo::onBtnPlayClicked);
+    connect(ui.combo_render, &QComboBox::currentIndexChanged,
+            this, &QtVideoWidgetDemo::onRenderBackendChanged);
     connect(ui.btn_stop, &QPushButton::clicked, this, [=]() {
         stopPlayback();
         setInfo(QString::fromUtf8("未播放"));
-        ui.stackedWidget->setCurrentWidget(ui.page_empty);
+        ui.stacked_main->setCurrentWidget(ui.page_empty);
         ui.btn_stop->setEnabled(false);
         ui.btn_play->setEnabled(true);
     });
 
     setInfo(QString::fromUtf8("未播放"));
-    ui.stackedWidget->setCurrentWidget(ui.page_empty);
+    ui.stacked_main->setCurrentWidget(ui.page_empty);
     ui.btn_stop->setEnabled(false);
 }
 
@@ -52,19 +60,39 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
     const QString url = ui.comboBox_url->currentText().trimmed();
     if (url.isEmpty())
     {
-        showError(QString::fromUtf8("请输入 RTSP 地址"));
+        showError(QString::fromUtf8("请输入播放地址"));
         return;
     }
 
     stopPlayback();
     m_queue->clear();
+    // 清掉上一轮残留帧与同步状态（含"退化到最新帧"标志）
+    m_videoWidget->resetPlaybackState();
     m_audioBuffer->clear();
     m_audioBuffer->resetClock();
+    // 每次重新播放给音频设备一次机会（可能是刚插上的）
+    m_audioUnavailable = false;
 
     // 连接期间禁用按钮，避免重复点击把正在建立的连接又拆掉
     ui.btn_play->setEnabled(false);
     setInfo(QString::fromUtf8("正在连接 %1 …").arg(url));
-    ui.stackedWidget->setCurrentWidget(ui.page_empty);
+    ui.stacked_main->setCurrentWidget(ui.page_empty);
+
+    if (currentBackend() == RenderBackend::QtMedia)
+        startQtMediaPlayback(url);
+    else
+        startOpenGlPlayback(url);
+}
+
+QtVideoWidgetDemo::RenderBackend QtVideoWidgetDemo::currentBackend() const
+{
+    // combo_render 第二项是 Qt 内置播放器
+    return ui.combo_render->currentIndex() == 1 ? RenderBackend::QtMedia : RenderBackend::OpenGl;
+}
+
+void QtVideoWidgetDemo::startOpenGlPlayback(const QString &url)
+{
+    ui.stacked_player->setCurrentWidget(m_videoWidget);
 
     m_decoder = std::make_unique<RtspDecoder>(url, m_queue.get(), m_audioBuffer);
 
@@ -73,7 +101,7 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
         if (ui.comboBox_url->findText(url) < 0)
             ui.comboBox_url->insertItem(0, url);
 
-        ui.stackedWidget->setCurrentWidget(ui.page_player);
+        ui.stacked_main->setCurrentWidget(ui.page_player);
         ui.btn_stop->setEnabled(true);
     });
 
@@ -87,14 +115,17 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
         // 走到这里说明流是自然结束的；主动停止时 stopPlayback 已断开信号
         ui.btn_play->setEnabled(true);
         ui.btn_stop->setEnabled(false);
-        if (ui.stackedWidget->currentWidget() == ui.page_player)
+        if (ui.stacked_main->currentWidget() == ui.page_player)
         {
-            ui.stackedWidget->setCurrentWidget(ui.page_empty);
+            ui.stacked_main->setCurrentWidget(ui.page_empty);
             setInfo(QString::fromUtf8("流已结束"));
         }
     });
 
     connect(m_decoder.get(), &RtspDecoder::audioDataReady, this, [this](const QByteArray &pcm) {
+        // 设备不可用时不要再往缓冲里塞：没有消费者，只会持续溢出并刷警告
+        if (m_audioUnavailable)
+            return;
         ensureAudioOutput();
         if (m_audioBuffer)
             m_audioBuffer->append(pcm);
@@ -103,9 +134,75 @@ void QtVideoWidgetDemo::onBtnPlayClicked()
     m_decoder->start();
 }
 
+void QtVideoWidgetDemo::startQtMediaPlayback(const QString &url)
+{
+    ui.stacked_player->setCurrentWidget(m_qtPlayer);
+
+    connect(m_qtPlayer, &QtMediaPlayerWidget::opened, this, [this, url]() {
+        if (ui.comboBox_url->findText(url) < 0)
+            ui.comboBox_url->insertItem(0, url);
+
+        ui.stacked_main->setCurrentWidget(ui.page_player);
+        ui.btn_stop->setEnabled(true);
+    });
+
+    connect(m_qtPlayer, &QtMediaPlayerWidget::errorOccurred, this, [this](const QString &message) {
+        showError(message);
+        ui.btn_play->setEnabled(true);
+        ui.btn_stop->setEnabled(false);
+    });
+
+    connect(m_qtPlayer, &QtMediaPlayerWidget::finished, this, [this]() {
+        ui.btn_play->setEnabled(true);
+        ui.btn_stop->setEnabled(false);
+        if (ui.stacked_main->currentWidget() == ui.page_player)
+        {
+            ui.stacked_main->setCurrentWidget(ui.page_empty);
+            setInfo(QString::fromUtf8("播放结束"));
+        }
+    });
+
+    // 带 scheme（rtsp / http / file）按 URL 处理，纯路径按本地文件处理，
+    // 避免 QUrl::fromUserInput 的启发式判断把相对路径当成 http 地址
+    const QUrl source = url.contains(QString::fromUtf8("://"))
+        ? QUrl(url)
+        : QUrl::fromLocalFile(url);
+    m_qtPlayer->play(source);
+}
+
+void QtVideoWidgetDemo::onRenderBackendChanged()
+{
+    // 切换渲染方式时先停掉当前播放，避免两套解码器同时占用资源
+    stopPlayback();
+    m_queue->clear();
+    // 清掉上一轮残留帧与同步状态（含"退化到最新帧"标志）
+    m_videoWidget->resetPlaybackState();
+    m_audioBuffer->clear();
+    m_audioBuffer->resetClock();
+
+    const bool useQtMedia = currentBackend() == RenderBackend::QtMedia;
+    ui.stacked_player->setCurrentWidget(useQtMedia ? static_cast<QWidget *>(m_qtPlayer)
+                                              : static_cast<QWidget *>(m_videoWidget));
+
+    ui.stacked_main->setCurrentWidget(ui.page_empty);
+    ui.btn_play->setEnabled(true);
+    ui.btn_stop->setEnabled(false);
+    setInfo(useQtMedia
+        ? QString::fromUtf8("渲染方式：Qt 内置（QMediaPlayer + QVideoWidget）")
+        : QString::fromUtf8("渲染方式：OpenGL（FFmpeg 解码 + GL 渲染）"));
+}
+
 void QtVideoWidgetDemo::stopPlayback()
 {
     stopAudio();
+
+    // Qt 内置播放器是常驻对象：停的时候断开它发回本窗口的信号，
+    // 避免下一轮播放重复连接同一个 lambda
+    if (m_qtPlayer)
+    {
+        m_qtPlayer->disconnect(this);
+        m_qtPlayer->stop();
+    }
 
     if (!m_decoder)
         return;
@@ -127,7 +224,7 @@ void QtVideoWidgetDemo::stopPlayback()
 
 void QtVideoWidgetDemo::ensureAudioOutput()
 {
-    if (m_audioSink)
+    if (m_audioSink || m_audioUnavailable)
         return;
 
     // Qt6 的 QAudioFormat 只描述采样率/声道/样本格式，不再有 codec/字节序字段，
@@ -141,6 +238,7 @@ void QtVideoWidgetDemo::ensureAudioOutput()
     if (device.isNull() || !device.isFormatSupported(format))
     {
         qWarning() << "48kHz/16bit/stereo not supported by default output device, audio disabled";
+        m_audioUnavailable = true;
         return;
     }
 
@@ -175,6 +273,6 @@ void QtVideoWidgetDemo::setInfo(const QString &text, bool isError)
 
 void QtVideoWidgetDemo::showError(const QString &message)
 {
-    ui.stackedWidget->setCurrentWidget(ui.page_empty);
+    ui.stacked_main->setCurrentWidget(ui.page_empty);
     setInfo(message, true);
 }
