@@ -7,6 +7,7 @@
 #include <QAudioDevice>
 #include <QAudioFormat>
 #include <QAudioSink>
+#include <QFileDialog>
 
 #include "player/AudioBuffer.h"
 #include "player/GLVideoWidget.h"
@@ -39,6 +40,13 @@ QtVideoWidgetDemo::QtVideoWidgetDemo(QWidget *parent)
         ui.stacked_main->setCurrentWidget(ui.page_empty);
         ui.btn_stop->setEnabled(false);
         ui.btn_play->setEnabled(true);
+    });
+    connect(ui.btn_open, &QPushButton::clicked, this, [=]() {
+        QString filepath = QFileDialog::getOpenFileName(this, tr("打开视频文件"), "");
+        if (!filepath.isEmpty())
+        {
+            ui.comboBox_url->setCurrentText(filepath);
+        }
     });
 
     setInfo(QString::fromUtf8("未播放"));
